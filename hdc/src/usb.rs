@@ -3,10 +3,24 @@
 //! Uses libusb1_sys directly for async bulk transfers with a dedicated event
 //! thread, eliminating the Mutex bottleneck of the synchronous rusb approach.
 //! Device enumeration still uses rusb for convenience.
+//!
+//! ## 生命周期安全（2026-11-27 根治重构）
+//!
+//! libusb 硬性约束：**句柄上存在未完成 transfer 时调用 `libusb_close` 是未定义行为**
+//! （Windows 后端的内核 overlapped IO 完成回调会引用已释放结构，实测 0xC0000005 访问违例）。
+//! 旧实现 drop 时先停事件线程再立即 close，断开场景（拔线/虚假重枚举/强杀重启）下
+//! in-flight 的 bulk 读（超时可达 30s）恰无事件服务，close 即崩溃。
+//!
+//! 现行设计：
+//! 1. **进程级常驻事件线程**（[`ensure_event_thread`]，OnceLock 单例，进程退出前永不停止），
+//!    所有连接共享同一 GlobalContext 事件服务；
+//! 2. **in-flight 计数**（[`INFLIGHT_TRANSFERS`]）：提交 +1、回调完成 -1；
+//! 3. **延迟安全关闭**：连接 drop 不直接 close，而是把句柄放入 [`CLOSE_GRAVEYARD`]，
+//!    由常驻事件线程每轮确认对应 in-flight 归零后才 `release_interface` + `libusb_close`。
 
 use rusb::UsbContext;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::io::{self, Error, ErrorKind};
 use std::os::raw::c_void;
 use std::time::Duration;
@@ -18,6 +32,67 @@ const HARMONY_SUBCLASS: u8 = 0x50;
 const HARMONY_PROTOCOL: u8 = 0x01;
 const HARMONY_EP_NUM: u8 = 2;
 
+/// 尚未完成（提交后、回调处理完前）的 libusb transfer 数量
+static INFLIGHT_TRANSFERS: AtomicUsize = AtomicUsize::new(0);
+
+/// 等待安全关闭的连接（in-flight 归零后由常驻事件线程执行 release+close）
+struct PendingClose {
+    handle: *mut libusb1_sys::libusb_device_handle,
+    interface: i32,
+}
+// 句柄指针仅由常驻 libusb 事件线程串行消费（release/close），跨线程入队是有意为之
+unsafe impl Send for PendingClose {}
+
+/// 墓园队列：drop 后等待 in-flight 归零的句柄
+static CLOSE_GRAVEYARD: OnceLock<Mutex<Vec<PendingClose>>> = OnceLock::new();
+
+/// 事件线程单例句柄（OnceLock 的初始化即保证线程只启动一次）
+static EVENT_THREAD: OnceLock<()> = OnceLock::new();
+
+fn graveyard() -> &'static Mutex<Vec<PendingClose>> {
+    CLOSE_GRAVEYARD.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 启动进程级常驻 libusb 事件线程（幂等）。
+///
+/// 该线程是唯一的事件服务者：处理所有已提交 transfer 的完成回调，
+/// 并每轮检查墓园队列，把 in-flight 已归零的句柄安全关闭。
+fn ensure_event_thread() {
+    EVENT_THREAD.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("libusb-events".into())
+            .spawn(|| {
+                info!("libusb event thread started (process-lifetime)");
+                let ctx = unsafe { rusb::GlobalContext::default().as_raw() };
+                loop {
+                    unsafe {
+                        let mut tv = libc::timeval { tv_sec: 0, tv_usec: 100_000 };
+                        libusb1_sys::libusb_handle_events_timeout_completed(ctx, &mut tv, std::ptr::null_mut());
+                    }
+                    // 事件处理完一轮后，扫描墓园：in-flight 已归零的句柄才允许释放
+                    let mut graveyard = match graveyard().lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    if graveyard.is_empty() {
+                        continue;
+                    }
+                    let inflight = INFLIGHT_TRANSFERS.load(Ordering::SeqCst);
+                    if inflight == 0 {
+                        for pending in graveyard.drain(..) {
+                            unsafe {
+                                let _ = libusb1_sys::libusb_release_interface(pending.handle, pending.interface);
+                                libusb1_sys::libusb_close(pending.handle);
+                            }
+                            debug!("libusb handle closed safely (inflight drained)");
+                        }
+                    }
+                }
+            })
+            .expect("failed to spawn libusb event thread");
+    });
+}
+
 #[derive(Debug, Clone)]
 pub struct UsbDeviceInfo {
     pub serial_number: String,
@@ -26,35 +101,37 @@ pub struct UsbDeviceInfo {
     pub device_address: u8,
 }
 
-/// Async USB connection using libusb async API with a dedicated event thread.
-/// Multiple read/write transfers can be in flight concurrently without locking.
+/// Async USB connection using libusb async API served by the process-lifetime
+/// event thread. Multiple read/write transfers can be in flight concurrently
+/// without locking.
+///
+/// drop 时句柄进入墓园队列延迟安全关闭（见模块文档），本结构自身不做任何 libusb 释放。
 pub struct AsyncUsbConnection {
     pub handle: *mut libusb1_sys::libusb_device_handle,
     pub interface: u8,
     pub bulk_in: u8,
     pub bulk_out: u8,
     pub max_packet_size: u16,
-    context: *mut libusb1_sys::libusb_context,
-    stop_events: Arc<AtomicBool>,
-    _event_thread: Option<std::thread::JoinHandle<()>>,
 }
 
-// libusb device handles and contexts are safe to send across threads.
+// libusb device handles are safe to send across threads; 关闭由常驻事件线程串行执行。
 unsafe impl Send for AsyncUsbConnection {}
 unsafe impl Sync for AsyncUsbConnection {}
 
 impl Drop for AsyncUsbConnection {
     fn drop(&mut self) {
-        unsafe {
-            self.stop_events.store(true, Ordering::Relaxed);
-            if let Some(t) = self._event_thread.take() {
-                let _ = t.join();
-            }
-            libusb1_sys::libusb_release_interface(self.handle, self.interface as i32);
-            libusb1_sys::libusb_close(self.handle);
-            // NOTE: we do NOT call libusb_exit here because the context is
-            // the global rusb context which outlives this connection.
+        // 不直接 release/close：若仍有 in-flight transfer（如拔线时挂起的 30s 超时读），
+        // close 句柄是未定义行为。交由常驻事件线程在 in-flight 归零后安全关闭。
+        ensure_event_thread();
+        let pending = PendingClose {
+            handle: self.handle,
+            interface: self.interface as i32,
+        };
+        match graveyard().lock() {
+            Ok(mut g) => g.push(pending),
+            Err(poisoned) => poisoned.into_inner().push(pending),
         }
+        trace!("connection dropped, handle queued for safe close");
     }
 }
 
@@ -79,6 +156,9 @@ impl AsyncUsbConnection {
             return Err(Error::new(ErrorKind::Other, "libusb_alloc_transfer failed"));
         }
 
+        // 常驻事件线程安全关闭依赖 in-flight 计数：提交 +1，回调处理完 -1
+        INFLIGHT_TRANSFERS.fetch_add(1, Ordering::SeqCst);
+
         unsafe {
             libusb1_sys::libusb_fill_bulk_transfer(
                 transfer,
@@ -93,6 +173,8 @@ impl AsyncUsbConnection {
 
             let r = libusb1_sys::libusb_submit_transfer(transfer);
             if r != 0 {
+                // 提交失败：transfer 不会进入事件循环，回滚计数
+                INFLIGHT_TRANSFERS.fetch_sub(1, Ordering::SeqCst);
                 libusb1_sys::libusb_free_transfer(transfer);
                 drop(Box::from_raw(tx as *mut tokio::sync::oneshot::Sender<io::Result<usize>>));
                 return Err(Error::new(
@@ -128,6 +210,8 @@ impl AsyncUsbConnection {
             };
 
             libusb1_sys::libusb_free_transfer(transfer);
+            // free 后才递减计数：保证墓园关闭动作只在本 transfer 彻底释放后发生
+            INFLIGHT_TRANSFERS.fetch_sub(1, Ordering::SeqCst);
             let _ = tx.send(result);
         }
     }
@@ -303,28 +387,10 @@ pub async fn connect_usb_device(serial: &str) -> io::Result<AsyncUsbConnection> 
                 // Get raw pointer for async transfers, then prevent rusb from
                 // auto-releasing interfaces or closing the handle.
                 let raw_handle = handle.as_raw();
-                let raw_context = rusb::GlobalContext::default().as_raw();
                 std::mem::forget(handle);
 
-                let stop_events = Arc::new(AtomicBool::new(false));
-                let stop_clone = stop_events.clone();
-                let ctx_usize = raw_context as usize;
-                let event_thread = std::thread::spawn(move || {
-                    let ctx = ctx_usize as *mut libusb1_sys::libusb_context;
-                    while !stop_clone.load(Ordering::Relaxed) {
-                        let mut tv = libc::timeval {
-                            tv_sec: 0,
-                            tv_usec: 100_000,
-                        };
-                        unsafe {
-                            libusb1_sys::libusb_handle_events_timeout_completed(
-                                ctx,
-                                &mut tv,
-                                std::ptr::null_mut(),
-                            );
-                        }
-                    }
-                });
+                // 进程级常驻事件线程：负责所有 transfer 的完成回调与墓园句柄的安全关闭
+                ensure_event_thread();
 
                 return Ok(AsyncUsbConnection {
                     handle: raw_handle,
@@ -332,9 +398,6 @@ pub async fn connect_usb_device(serial: &str) -> io::Result<AsyncUsbConnection> 
                     bulk_in: in_addr,
                     bulk_out: out_addr,
                     max_packet_size,
-                    context: raw_context,
-                    stop_events,
-                    _event_thread: Some(event_thread),
                 });
             }
 

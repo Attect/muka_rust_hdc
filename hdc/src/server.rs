@@ -2416,7 +2416,9 @@ fn resolve_file_paths(params: &[String]) -> io::Result<(String, String)> {
     }
     let local_raw = strip_quotes(&params[idx]);
     let remote_raw = strip_quotes(&params[idx + 1]);
-    let local_path = if cwd.is_empty() {
+    // 对齐官方 transfer.cpp ExtractRelativePath：仅当本地路径不是绝对路径时才拼接 -cwd
+    // （Windows 盘符路径如 C:\... 是绝对路径，无条件拼接会产生 "dir\C:\..." 的非法路径）
+    let local_path = if cwd.is_empty() || Path::new(&local_raw).is_absolute() {
         local_raw
     } else {
         format!("{}{}{}", cwd.trim_end_matches(std::path::MAIN_SEPARATOR), std::path::MAIN_SEPARATOR, local_raw)
@@ -2600,7 +2602,10 @@ async fn handle_server_file_send(
 
         // Daemon may send FileFinish payload=[1] first (write completion notify),
         // then FileFinish payload=[0] (reply to our FileFinish). Wait for the final one.
-        let timeout = tokio::time::Duration::from_secs(30);
+        // daemon 写完成后还需 fsync 大文件到存储，耗时与文件大小成正比
+        // （实测 2GB 超过固定 30s），按大小自适应：60s 基础 + 每 GB 180s。
+        let finish_timeout_secs = 60u64.saturating_add((file_size / (1024 * 1024 * 1024)).saturating_mul(180));
+        let timeout = tokio::time::Duration::from_secs(finish_timeout_secs.max(60));
         let result = tokio::time::timeout(timeout, async {
             loop {
                 match rx.recv().await {
@@ -3032,13 +3037,36 @@ async fn install_single_hap(
             match rx.recv().await {
                 Some(task) => match task.command {
                     HdcCommand::AppFinish => {
+                        info!(
+                            "AppFinish raw payload ({} bytes): {:02X?} text={:?}",
+                            task.payload.len(),
+                            &task.payload,
+                            String::from_utf8_lossy(&task.payload)
+                        );
                         if task.payload.len() >= 2 {
                             let mode = task.payload[0];
-                            // Official daemon bug: exitStatus is actually a bool result (true=success=1),
-                            // but AsyncInstallFinish checks `exitStatus == 0`. So payload[1]=0 means success.
-                            let result = task.payload[1] == 0;
-                            let msg = String::from_utf8_lossy(&task.payload[2..]);
-                            return (mode, result, msg.to_string());
+                            // 官方 host_app.cpp CheckInstallContinue 不读 payload[1]（CLI 仅打印
+                            // payload[2..] 的 msg 文本），且其布尔语义存在官方版本差异（当前 master
+                            // 分支 daemon_app.cpp 为 push_back(exitStatus == 0)，真机实测 payload[1]=0
+                            // 表示成功）。成败判定以 msg 文本为准，空 msg 保守判为失败。
+                            let msg = if task.payload.len() > 2 {
+                                String::from_utf8_lossy(&task.payload[2..]).to_string()
+                            } else {
+                                String::new()
+                            };
+                            let lower = msg.to_lowercase();
+                            let has_fail = lower.contains("error")
+                                || lower.contains("failed")
+                                || lower.contains("[fail]");
+                            let result = lower.contains("install bundle successfully") && !has_fail;
+                            // 官方 CLI 会把 daemon 的安装结果文本回显给用户
+                            // （CheckInstallContinue：LogMsg(MSG_INFO, "App install path:... msg:...")），
+                            // 缺失回显时客户端只能看到 AppMod finish 而无法判定成败
+                            if !msg.is_empty() {
+                                let echo = format!("App install path:{remote_path} msg:{msg}");
+                                tcp_map.send_channel_message(channel_id, echo.as_bytes()).await.ok();
+                            }
+                            return (mode, result, msg);
                         } else {
                             return (0, false, "Invalid AppFinish payload".to_string());
                         }
@@ -3061,9 +3089,10 @@ async fn install_single_hap(
 
     match install_result {
         Ok((mode, result, msg)) => {
-            if result {
-                tcp_map.send_channel_message(channel_id, format!("AppMod finish: {}\r\n", file_name).as_bytes()).await?;
-            } else {
+            // 官方 CLI 在安装队列排空时无条件输出 AppMod finish（host_app.cpp
+            // CheckInstallContinue 的 MSG_OK），成败由前置 [Fail] 前缀与 bm 输出文本表达
+            tcp_map.send_channel_message(channel_id, b"AppMod finish\r\n").await?;
+            if !result {
                 let mode_str = match mode {
                     1 => "install",
                     2 => "uninstall",
@@ -4277,7 +4306,11 @@ const RECONNECT_BACKOFF_MAX_SECS: u64 = 30;
 /// Slow safety poll for the device monitor. Plug/unplug is normally detected
 /// by hotplug events; this only covers missed events and re-adoption after
 /// backoff expiry.
-const FALLBACK_POLL_SECS: u64 = 30;
+///
+/// 间隔对齐官方 hdc（developtools_hdc define.h：DEVICE_CHECK_INTERVAL = 3000ms，
+/// 即官方 server 每 3 秒轮询一次设备列表），保证 WM_DEVICECHANGE 丢失时
+/// 新设备的最坏发现时间与官方一致。
+const FALLBACK_POLL_SECS: u64 = 3;
 
 /// Enumerate HarmonyOS USB devices and start sessions for newly-adopted
 /// devices.
@@ -4415,6 +4448,12 @@ async fn record_session_outcome(
 }
 
 async fn usb_device_monitor(connect_map: ConnectMap, tcp_map: TcpMap, usb_map: UsbMap, forward_map: ForwardMap) {
+    // 启动初期延迟：若上一个 hdc 进程被强杀（未优雅释放 libusb claim），Windows USB 驱动
+    // 会处于短暂的重新枚举窗口；此时立即 enumerate/open 同一设备曾实测触发原生访问违例
+    // （0xC0000005，重启风暴约 1/15 概率复现，崩溃发生在启动后 0.3 秒的首轮枚举/会话建立期）。
+    // 延迟跨过该窗口后再做首次枚举。真实拔插场景不受影响（延迟仅发生在进程启动时一次）。
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
     let known_devices = Arc::new(tokio::sync::Mutex::new(HashSet::new()));
     // Physical device snapshot for arrival/removal change detection.
     let physical_devices = Arc::new(tokio::sync::Mutex::new(HashSet::new()));

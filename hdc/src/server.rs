@@ -1659,22 +1659,50 @@ async fn dispatch_task(
                     payload,
                 };
                 let data = concat_pack(&msg);
+                // Register the response collector BEFORE sending the command so fast
+                // daemon replies (e.g. `echo`) cannot slip past the routing window
+                // and get dropped by the session read loop.
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TaskMessage>();
+                usb_map.register_response_channel(session_id, channel_id, tx).await;
                 // Try TCP first, then fallback to USB
                 if tcp_map.send_to_session(session_id, &data).await.is_err() {
                     if let Err(e) = usb_map.send_to_session(session_id, &data).await {
+                        usb_map.unregister_response_channel(session_id, channel_id).await;
                         tcp_map.send_channel_message(channel_id, format!("[Fail]Send to daemon failed: {e}\r\n").as_bytes()).await?;
+                        maybe_end_channel(tcp_map, channel_id).await;
+                        return Ok(());
                     }
                 }
                 // Track this channel so we can close it if the USB device disconnects.
                 tcp_map.associate_channel_with_session(channel_id, session_id).await;
-                // For commands that the daemon does not close itself (e.g. uninstall),
-                // collect responses and close the channel after a short idle timeout.
-                if cmd == HdcCommand::AppUninstall {
-                    let _ = collect_daemon_response_then_close(
-                        tcp_map, usb_map, session_id, channel_id,
-                    ).await;
+                // Stream daemon responses to the client until KernelChannelClose or idle.
+                // The response channel is registered before the command is sent, so early
+                // KernelEcho frames cannot be lost to a routing race. The idle timeout also
+                // ends sessions whose daemon never sends KernelChannelClose (dead session),
+                // so the client gets a closed connection instead of hanging forever.
+                let idle = tokio::time::Duration::from_secs(5);
+                loop {
+                    match tokio::time::timeout(idle, rx.recv()).await {
+                        Ok(Some(task)) => {
+                            if task.command == HdcCommand::KernelChannelClose {
+                                break;
+                            }
+                            // KernelEcho payload format: [level_byte, message_bytes];
+                            // strip the leading level byte for the client.
+                            let payload = if task.command == HdcCommand::KernelEcho && !task.payload.is_empty() {
+                                &task.payload[1..]
+                            } else {
+                                &task.payload[..]
+                            };
+                            if tcp_map.send_channel_message(channel_id, payload).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
                 }
-                // For other commands the daemon is expected to send KernelChannelClose
+                usb_map.unregister_response_channel(session_id, channel_id).await;
+                maybe_end_channel(tcp_map, channel_id).await;
             }
             Err(e) => {
                 tcp_map.send_channel_message(channel_id, format!("[Fail]{e}\r\n").as_bytes()).await?;
@@ -4814,9 +4842,20 @@ async fn start_usb_session(
                     } else {
                         &task.payload[1..]
                     };
-                    let _ = tcp_map.send_channel_message(task.channel_id, payload).await;
+                    if let Err(e) = tcp_map.send_channel_message(task.channel_id, payload).await {
+                        warn!(
+                            "USB session {session_id}: failed to forward KernelEcho {}B to channel {}: {e}",
+                            payload.len(),
+                            task.channel_id
+                        );
+                    }
                 } else if task.command == HdcCommand::KernelEchoRaw {
-                    let _ = tcp_map.send_channel_message(task.channel_id, &task.payload).await;
+                    if let Err(e) = tcp_map.send_channel_message(task.channel_id, &task.payload).await {
+                        warn!(
+                            "USB session {session_id}: failed to forward KernelEchoRaw to channel {}: {e}",
+                            task.channel_id
+                        );
+                    }
                 } else if task.command == HdcCommand::KernelChannelClose {
                     // Official server sends KernelChannelClose as HDC protocol message which
                     // the client ignores. Since send_channel_message sends length-prefixed

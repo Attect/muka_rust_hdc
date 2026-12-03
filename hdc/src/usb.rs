@@ -35,6 +35,14 @@ const HARMONY_EP_NUM: u8 = 2;
 /// 尚未完成（提交后、回调处理完前）的 libusb transfer 数量
 static INFLIGHT_TRANSFERS: AtomicUsize = AtomicUsize::new(0);
 
+/// 单个 in-flight transfer 的堆上下文：oneshot 回传通道 + transfer 专属缓冲。
+/// 由 `Box::into_raw` 交给 libusb user_data，回调线程 `Box::from_raw` 统一释放；
+/// 调用方协程取消时上下文不受影响（缓冲所有权随回调路径存活，无悬垂）。
+struct TransferCtx {
+    tx: tokio::sync::oneshot::Sender<(io::Result<usize>, Box<[u8]>)>,
+    buf: Box<[u8]>,
+}
+
 /// 等待安全关闭的连接（in-flight 归零后由常驻事件线程执行 release+close）
 struct PendingClose {
     handle: *mut libusb1_sys::libusb_device_handle,
@@ -136,23 +144,29 @@ impl Drop for AsyncUsbConnection {
 }
 
 impl AsyncUsbConnection {
-    /// Submit an async bulk transfer and await its completion.
+    /// Submit an async bulk transfer with an owned heap buffer and await completion.
     ///
-    /// `buf` must remain valid until the returned future resolves.
-    /// For writes the caller should pass a owned or borrowed buffer that
-    /// outlives the await point.
+    /// 缓冲所有权随 transfer 存活（通过 TransferCtx 由回调统一释放/归还）：
+    /// 调用方协程取消（future drop）不会使 libusb 引用的缓冲悬垂，
+    /// 事件线程的回调访问的始终是堆上存活的内存。返回 `(io::Result<usize>, buf)`，
+    /// 读传输的数据经 buf 归还调用方。
     async fn submit_transfer(
         &self,
         endpoint: u8,
-        buf: &mut [u8],
+        mut buf: Box<[u8]>,
         timeout_ms: u32,
-    ) -> io::Result<usize> {
-        let (tx, rx) = tokio::sync::oneshot::channel::<io::Result<usize>>();
-        let tx = Box::into_raw(Box::new(tx)) as *mut c_void;
+    ) -> io::Result<(io::Result<usize>, Box<[u8]>)> {
+        let (tx, rx) = tokio::sync::oneshot::channel::<(io::Result<usize>, Box<[u8]>)>();
+        // 预先捕获堆缓冲的原始指针与长度：buf move 进 ctx 后堆地址不变，
+        // fill_bulk_transfer 直接使用原始指针，避免对 ctx raw pointer 的隐式 autoref。
+        let buf_ptr = buf.as_mut_ptr();
+        let buf_len = buf.len();
+        let ctx = Box::new(TransferCtx { tx, buf });
+        let ctx_ptr = Box::into_raw(ctx);
 
         let transfer = unsafe { libusb1_sys::libusb_alloc_transfer(0) };
         if transfer.is_null() {
-            unsafe { drop(Box::from_raw(tx as *mut tokio::sync::oneshot::Sender<io::Result<usize>>)) };
+            drop(unsafe { Box::from_raw(ctx_ptr) });
             return Err(Error::new(ErrorKind::Other, "libusb_alloc_transfer failed"));
         }
 
@@ -164,19 +178,19 @@ impl AsyncUsbConnection {
                 transfer,
                 self.handle,
                 endpoint,
-                buf.as_mut_ptr(),
-                buf.len() as i32,
+                buf_ptr,
+                buf_len as i32,
                 Self::transfer_callback,
-                tx,
+                ctx_ptr as *mut c_void,
                 timeout_ms,
             );
 
             let r = libusb1_sys::libusb_submit_transfer(transfer);
             if r != 0 {
-                // 提交失败：transfer 不会进入事件循环，回滚计数
+                // 提交失败：transfer 不会进入事件循环，由本线程回收上下文并回滚计数
+                drop(Box::from_raw(ctx_ptr));
                 INFLIGHT_TRANSFERS.fetch_sub(1, Ordering::SeqCst);
                 libusb1_sys::libusb_free_transfer(transfer);
-                drop(Box::from_raw(tx as *mut tokio::sync::oneshot::Sender<io::Result<usize>>));
                 return Err(Error::new(
                     ErrorKind::Other,
                     format!("libusb_submit_transfer failed: {r}"),
@@ -184,14 +198,17 @@ impl AsyncUsbConnection {
             }
         }
 
-        rx.await
-            .map_err(|_| Error::new(ErrorKind::Other, "USB transfer cancelled (sender dropped)"))?
+        // 调用方取消时 ctx 与缓冲仍由回调线程安全释放，取消路径无悬垂
+        let (result, buf) = rx
+            .await
+            .map_err(|_| Error::new(ErrorKind::Other, "USB transfer cancelled (sender dropped)"))?;
+        Ok((result, buf))
     }
 
     extern "system" fn transfer_callback(transfer: *mut libusb1_sys::libusb_transfer) {
         unsafe {
-            let tx = Box::from_raw(
-                (*transfer).user_data as *mut tokio::sync::oneshot::Sender<io::Result<usize>>,
+            let mut ctx = Box::from_raw(
+                (*transfer).user_data as *mut TransferCtx,
             );
             let status = (*transfer).status;
             let actual_length = (*transfer).actual_length as usize;
@@ -212,20 +229,30 @@ impl AsyncUsbConnection {
             libusb1_sys::libusb_free_transfer(transfer);
             // free 后才递减计数：保证墓园关闭动作只在本 transfer 彻底释放后发生
             INFLIGHT_TRANSFERS.fetch_sub(1, Ordering::SeqCst);
-            let _ = tx.send(result);
+            // 缓冲所有权随消息归还调用方（接收端不存在时 ctx 与缓冲在此线程安全释放）
+            let _ = ctx.tx.send((result, std::mem::take(&mut ctx.buf)));
         }
     }
 
-    /// Read up to `buf.len()` bytes from a bulk IN endpoint.
-    pub async fn read_bulk(&self, endpoint: u8, buf: &mut [u8], timeout_ms: u32) -> io::Result<usize> {
-        self.submit_transfer(endpoint, buf, timeout_ms).await
+    /// Read up to `len` bytes from a bulk IN endpoint.
+    /// 返回 `(实际字节数, 缓冲)`，缓冲所有权归调用方。
+    pub async fn read_bulk(
+        &self,
+        endpoint: u8,
+        len: usize,
+        timeout_ms: u32,
+    ) -> io::Result<(usize, Box<[u8]>)> {
+        let buf = vec![0u8; len].into_boxed_slice();
+        let (result, buf) = self.submit_transfer(endpoint, buf, timeout_ms).await?;
+        result.map(|n| (n, buf))
     }
 
     /// Write all bytes in `data` to a bulk OUT endpoint.
     pub async fn write_bulk(&self, endpoint: u8, data: &[u8], timeout_ms: u32) -> io::Result<usize> {
-        // Clone data into a Vec so the buffer lives long enough for the async transfer.
-        let mut buf = data.to_vec();
-        self.submit_transfer(endpoint, &mut buf, timeout_ms).await
+        // 数据拷入堆缓冲随 transfer 存活，调用方取消无悬垂。
+        let buf = data.to_vec().into_boxed_slice();
+        let (result, _) = self.submit_transfer(endpoint, buf, timeout_ms).await?;
+        result
     }
 }
 

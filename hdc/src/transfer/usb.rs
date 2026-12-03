@@ -31,10 +31,11 @@ pub async fn read_exact_from_usb(
         // For the first read use the caller's timeout; subsequent partial reads
         // use a short timeout so we don't hang forever if the stream breaks.
         let read_timeout = if index == 0 { timeout_ms } else { 5000 };
-        let n = conn.read_bulk(endpoint, &mut data[index..index + to_read], read_timeout).await?;
+        let (n, chunk) = conn.read_bulk(endpoint, to_read, read_timeout).await?;
         if n == 0 {
             return Err(Error::new(ErrorKind::ConnectionAborted, "USB peer shutdown"));
         }
+        data[index..index + n].copy_from_slice(&chunk[..n]);
         index += n;
     }
     Ok(data)
@@ -47,8 +48,8 @@ pub async fn read_usb_drop(
     endpoint: u8,
     buf_size: usize,
 ) -> io::Result<usize> {
-    let mut buf = vec![0u8; buf_size];
-    conn.read_bulk(endpoint, &mut buf, 500).await
+    let (n, _) = conn.read_bulk(endpoint, buf_size, 500).await?;
+    Ok(n)
 }
 
 /// Build a USB packet header.

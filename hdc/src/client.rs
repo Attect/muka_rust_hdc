@@ -4,12 +4,6 @@ use crate::parser::ParsedCommand;
 use crate::server;
 use hdc_protocol::config::{get_version, HdcCommand, HANDSHAKE_MESSAGE, BANNER_SIZE, KEY_MAX_SIZE};
 
-#[cfg(target_os = "windows")]
-use windows_sys::Win32::System::Console::{
-    GetConsoleMode, GetStdHandle, SetConsoleMode, ReadConsoleInputW, INPUT_RECORD, KEY_EVENT,
-    KEY_EVENT_RECORD, STD_INPUT_HANDLE, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
-    ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
-};
 use std::io::{self, Error, ErrorKind};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -434,7 +428,7 @@ struct ConsoleModeGuard {
 #[cfg(unix)]
 impl ConsoleModeGuard {
     fn new() -> Option<Self> {
-        use libc::{tcgetattr, tcsetattr, ECHO, ICANON, ISIG, TCSANOW, VMIN, VTIME};
+        use libc::{cfmakeraw, tcgetattr, tcsetattr, TCSANOW, VMIN, VTIME};
         unsafe {
             let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
             if tcgetattr(0, termios.as_mut_ptr()) != 0 {
@@ -442,10 +436,12 @@ impl ConsoleModeGuard {
             }
             let original_termios = termios.assume_init();
             let mut termios = original_termios;
-            termios.c_lflag &= !(ECHO | ICANON | ISIG);
+            cfmakeraw(&mut termios);
             termios.c_cc[VMIN] = 1;
             termios.c_cc[VTIME] = 0;
-            let _ = tcsetattr(0, TCSANOW, &termios);
+            if tcsetattr(0, TCSANOW, &termios) != 0 {
+                return None;
+            }
             Some(Self { original_termios })
         }
     }
@@ -558,62 +554,66 @@ async fn interactive_shell_loop(
     // are sent as raw bytes to the remote shell instead of being handled locally.
     let _console_guard = ConsoleModeGuard::new();
 
-    // Spawn stdin reader task
     let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
 
+    // Read stdin on a detached OS thread. Tokio's stdin/spawn_blocking readers cannot
+    // be cancelled while blocked, and the runtime waits for them during shutdown.
     #[cfg(target_os = "windows")]
-    let stdin_handle = {
-        let stdin_tx = stdin_tx.clone();
-        tokio::spawn(async move {
-            loop {
-                let result = tokio::task::spawn_blocking(|| {
-                    let mut buf = [0u8; 64];
-                    match read_console_raw(&mut buf) {
-                        Ok(0) => Ok(None),
-                        Ok(n) => Ok(Some(buf[..n].to_vec())),
-                        Err(e) => Err(e),
+    let stdin_thread = std::thread::spawn(move || {
+        loop {
+            let mut buf = [0u8; 64];
+            match read_console_raw(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if stdin_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                        break;
                     }
-                }).await;
-                match result {
-                    Ok(Ok(Some(data))) => {
-                        if stdin_tx.send(data).await.is_err() {
-                            break;
-                        }
-                    }
-                    _ => break,
                 }
+                Err(_) => break,
             }
-        })
-    };
+        }
+    });
 
     #[cfg(not(target_os = "windows"))]
-    let stdin_handle = {
-        let mut stdin = tokio::io::stdin();
-        let mut stdin_buf = vec![0u8; 1024];
-        tokio::spawn(async move {
-            loop {
-                match stdin.read(&mut stdin_buf).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if stdin_tx.send(stdin_buf[..n].to_vec()).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        })
-    };
+    let stdin_thread = std::thread::spawn(move || {
+        use std::io::Read;
 
-    // Main loop: bridge stdin->server and server->stdout.
-    // Server direction is checked first (biased) so that when the daemon closes
-    // the channel we break promptly instead of waiting forever on stdin.
+        let mut stdin = std::io::stdin();
+        let mut stdin_buf = vec![0u8; 1024];
+        loop {
+            match stdin.read(&mut stdin_buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if stdin_tx.blocking_send(stdin_buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Keep framed reads alive independently of stdin. Recreating read_server_message
+    // inside select! can discard a partially consumed header or payload because
+    // read_exact is not cancellation safe.
+    let (server_tx, mut server_rx) = tokio::sync::mpsc::channel::<io::Result<Vec<u8>>>(64);
+    let server_reader = tokio::spawn(async move {
+        loop {
+            let message = read_server_message(&mut rd).await;
+            let finished = message.is_err();
+            if server_tx.send(message).await.is_err() || finished {
+                break;
+            }
+        }
+    });
+
+    // Bridge complete server frames to stdout and stdin to the server. Neither
+    // direction can cancel a partially read frame owned by the reader task.
     let result = loop {
         tokio::select! {
-            biased;
-            data = read_server_message(&mut rd) => {
-                match data {
-                    Ok(d) => {
+            event = server_rx.recv() => {
+                match event {
+                    Some(Ok(d)) => {
                         if stdout.write_all(&d).await.is_err() {
                             break Ok(());
                         }
@@ -621,15 +621,11 @@ async fn interactive_shell_loop(
                             break Ok(());
                         }
                     }
-                    Err(_) => {
-                        // Server closed the connection. On Windows tokio::io::stdin()
-                        // blocks in a background thread that abort() cannot interrupt,
-                        // so we must force-exit to avoid hanging forever.
-                        #[cfg(target_os = "windows")]
-                        std::process::exit(0);
-                        #[cfg(not(target_os = "windows"))]
+                    Some(Err(e)) => {
+                        debug!("interactive shell server read ended: {e}");
                         break Ok(());
                     }
+                    None => break Ok(()),
                 }
             }
             Some(data) = stdin_rx.recv() => {
@@ -642,9 +638,12 @@ async fn interactive_shell_loop(
         }
     };
 
-    // Abort the stdin task so the process can exit promptly.
-    stdin_handle.abort();
-    let _ = stdin_handle.await;
+    server_reader.abort();
+    let _ = server_reader.await;
+
+    // Detaching a plain OS thread does not make Tokio runtime shutdown wait for
+    // a blocked console read. The process reaps it immediately after main returns.
+    drop(stdin_thread);
 
     // _console_guard is dropped here, restoring the original terminal mode.
     result

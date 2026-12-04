@@ -625,7 +625,7 @@ async fn handle_client(
                     let cm = connect_map.clone();
                     let um = usb_map.clone();
                     tokio::spawn(run_server_shell_bridge(
-                        rd, wr, cm, um, actual_key, channel_id
+                        rd, wr, cm, tcp_map.clone(), um, actual_key, channel_id
                     ));
                     return Ok(());
                 }
@@ -2134,6 +2134,8 @@ async fn start_tcp_daemon_session(
                     warn!("daemon read error: {e}");
                     connect_map_clone.remove(&connect_key).await;
                     let _ = tcp_map_clone.end_session(session_id).await;
+                    usb_map_clone.end_session_with_cleanup(session_id).await;
+                    tcp_map_clone.close_session_channels(session_id).await;
                     break;
                 }
             };
@@ -2321,10 +2323,21 @@ async fn get_process_pids() -> Vec<u32> {
 // Interactive shell bridge (server side)
 // ============================================================================
 
+async fn write_shell_client_message(
+    wr: &mut tokio::net::tcp::OwnedWriteHalf,
+    payload: &[u8],
+) -> io::Result<()> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput, "shell message too large"))?;
+    wr.write_all(&len.to_be_bytes()).await?;
+    wr.write_all(payload).await
+}
+
 async fn run_server_shell_bridge(
     mut rd: tokio::net::tcp::OwnedReadHalf,
     mut wr: tokio::net::tcp::OwnedWriteHalf,
     connect_map: ConnectMap,
+    tcp_map: TcpMap,
     usb_map: UsbMap,
     connect_key: String,
     channel_id: u32,
@@ -2332,51 +2345,55 @@ async fn run_server_shell_bridge(
     let session_id = match connect_map.get_session_id(&connect_key).await {
         Some(id) => id,
         None => {
-            let _ = wr.write_all(b"[Fail]No device connected\r\n").await;
+            let _ = write_shell_client_message(&mut wr, b"[Fail]No device connected\r\n").await;
             let _ = wr.shutdown().await;
             return;
         }
     };
 
-    // Register response channel for shell data from daemon
+    // Register before ShellInit so an immediate prompt or initialization error
+    // cannot arrive before the response route exists.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TaskMessage>();
     usb_map.register_response_channel(session_id, channel_id, tx).await;
 
-    // Send initial shell command to daemon
-    // Interactive shell uses ShellInit, not UnityExecute
     let shell_init = TaskMessage {
         channel_id,
         command: HdcCommand::ShellInit,
         payload: vec![],
     };
-    let data = concat_pack(&shell_init);
-    if let Err(e) = usb_map.send_to_session(session_id, &data).await {
+    if let Err(e) = send_to_session(&tcp_map, &usb_map, session_id, &concat_pack(&shell_init)).await {
         warn!("Failed to send shell init: {e}");
-        let _ = wr.write_all(format!("[Fail]{e}\r\n").as_bytes()).await;
+        let _ = write_shell_client_message(
+            &mut wr,
+            format!("[Fail]{e}\r\n").as_bytes(),
+        ).await;
         usb_map.unregister_response_channel(session_id, channel_id).await;
         let _ = wr.shutdown().await;
         return;
     }
 
-    // Spawn daemon reader: forward daemon shell data to TCP client
     let mut wr_for_daemon = wr;
-    let daemon_reader = tokio::spawn(async move {
+    let mut daemon_reader = tokio::spawn(async move {
         loop {
             match rx.recv().await {
                 Some(task) => {
                     match task.command {
                         HdcCommand::ShellData | HdcCommand::KernelEcho | HdcCommand::KernelEchoRaw => {
-                            // Send as length-prefixed raw data to client
-                            let msg = [&(task.payload.len() as u32).to_be_bytes()[..], &task.payload].concat();
-                            if wr_for_daemon.write_all(&msg).await.is_err() {
+                            // KernelEcho carries a leading message-level byte; interactive
+                            // PTY output (KernelEchoRaw/ShellData) is already raw bytes.
+                            let payload = if task.command == HdcCommand::KernelEcho && !task.payload.is_empty() {
+                                &task.payload[1..]
+                            } else {
+                                &task.payload[..]
+                            };
+                            if write_shell_client_message(&mut wr_for_daemon, payload).await.is_err() {
                                 let _ = wr_for_daemon.shutdown().await;
                                 break;
                             }
                         }
                         HdcCommand::KernelChannelClose => {
-                            // Official server sends KernelChannelClose as HDC protocol message which
-                            // the client ignores. Since we send length-prefixed raw data, forwarding
-                            // the payload would corrupt client output. Just close the connection.
+                            debug!("interactive shell channel {channel_id} closed by daemon");
+                            // Channel-close payload is control data, not shell output.
                             let _ = wr_for_daemon.shutdown().await;
                             break;
                         }
@@ -2384,8 +2401,8 @@ async fn run_server_shell_bridge(
                     }
                 }
                 None => {
-                    // All senders dropped (session ended / device disconnected).
-                    // Shutdown the write half so the client gets EOF promptly.
+                    debug!("interactive shell channel {channel_id} response stream ended");
+                    // Session cleanup drops the route and must also wake the client.
                     let _ = wr_for_daemon.shutdown().await;
                     break;
                 }
@@ -2393,25 +2410,56 @@ async fn run_server_shell_bridge(
         }
     });
 
-    // Read from TCP client and forward to daemon as ShellData
-    loop {
-        match recv_channel_message(&mut rd).await {
-            Ok(data) => {
-                let shell_msg = TaskMessage {
-                    channel_id,
-                    command: HdcCommand::ShellData,
-                    payload: data,
-                };
-                let packed = concat_pack(&shell_msg);
-                if usb_map.send_to_session(session_id, &packed).await.is_err() {
-                    break;
+    // wr is moved into the daemon reader after registration and ShellInit.
+    // Either EOF direction finishes the whole bridge; neither side may wait for
+    // the other after the remote shell has already closed.
+    let client_to_daemon = async {
+        loop {
+            match recv_channel_message(&mut rd).await {
+                Ok(data) => {
+                    let shell_msg = TaskMessage {
+                        channel_id,
+                        command: HdcCommand::ShellData,
+                        payload: data,
+                    };
+                    if send_to_session(&tcp_map, &usb_map, session_id, &concat_pack(&shell_msg))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
+                Err(_) => break,
             }
-            Err(_) => break,
+        }
+    };
+    tokio::pin!(client_to_daemon);
+
+    tokio::select! {
+        _ = &mut daemon_reader => {
+            debug!("interactive shell bridge {channel_id} finishing after daemon EOF");
+            // Acknowledge task teardown after all earlier output writes completed.
+            let close_msg = TaskMessage {
+                channel_id,
+                command: HdcCommand::KernelChannelClose,
+                payload: vec![0],
+            };
+            let _ = send_to_session(&tcp_map, &usb_map, session_id, &concat_pack(&close_msg)).await;
+        }
+        _ = &mut client_to_daemon => {
+            debug!("interactive shell bridge {channel_id} finishing after client EOF");
+            // A local client disconnect must release the daemon-side PTY task.
+            let close_msg = TaskMessage {
+                channel_id,
+                command: HdcCommand::KernelChannelClose,
+                payload: vec![0],
+            };
+            let _ = send_to_session(&tcp_map, &usb_map, session_id, &concat_pack(&close_msg)).await;
+            daemon_reader.abort();
+            let _ = daemon_reader.await;
         }
     }
 
-    let _ = daemon_reader.await;
     usb_map.unregister_response_channel(session_id, channel_id).await;
 }
 
@@ -4939,5 +4987,137 @@ mod tests {
         assert!(names.contains(&"Feature.hap".to_string()));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    async fn shell_test_tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        (client.unwrap(), accepted.unwrap().0)
+    }
+
+    async fn spawn_shell_test_bridge(
+        session_id: u32,
+        channel_id: u32,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        tokio::net::tcp::OwnedReadHalf,
+        tokio::net::tcp::OwnedWriteHalf,
+        tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        UsbMap,
+    ) {
+        let (client, server) = shell_test_tcp_pair().await;
+        let (client_rd, client_wr) = client.into_split();
+        let (server_rd, server_wr) = server.into_split();
+        let connect_map = ConnectMap::new();
+        connect_map.put("test-device".to_string(), DaemonInfo {
+            session_id,
+            conn_type: ConnectType::Usb("test-device".to_string()),
+            conn_status: ConnStatus::Connected,
+            dev_name: String::new(),
+            version: String::new(),
+        }).await;
+        let tcp_map = TcpMap::new();
+        let usb_map = UsbMap::new();
+        let (daemon_tx, daemon_rx) = tokio::sync::mpsc::unbounded_channel();
+        usb_map.start_session(session_id, daemon_tx).await;
+        let bridge = tokio::spawn(run_server_shell_bridge(
+            server_rd,
+            server_wr,
+            connect_map,
+            tcp_map,
+            usb_map.clone(),
+            "test-device".to_string(),
+            channel_id,
+        ));
+        (bridge, client_rd, client_wr, daemon_rx, usb_map)
+    }
+
+    #[tokio::test]
+    async fn shell_bridge_frames_missing_device_error() {
+        let (client, server) = shell_test_tcp_pair().await;
+        let (mut client_rd, _client_wr) = client.into_split();
+        let (server_rd, server_wr) = server.into_split();
+        let bridge = tokio::spawn(run_server_shell_bridge(
+            server_rd,
+            server_wr,
+            ConnectMap::new(),
+            TcpMap::new(),
+            UsbMap::new(),
+            "missing-device".to_string(),
+            7,
+        ));
+
+        let message = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            recv_channel_message(&mut client_rd),
+        ).await.unwrap().unwrap();
+        assert_eq!(message, b"[Fail]No device connected\r\n");
+        tokio::time::timeout(std::time::Duration::from_secs(1), bridge)
+            .await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn shell_bridge_remote_close_finishes_with_client_input_open() {
+        let session_id = 11;
+        let channel_id = 22;
+        let (bridge, mut client_rd, _client_wr, mut daemon_rx, usb_map) =
+            spawn_shell_test_bridge(session_id, channel_id).await;
+
+        let init = daemon_rx.recv().await.unwrap();
+        assert_eq!(hdc_protocol::serializer::unpack_task_message(&init).unwrap().command, HdcCommand::ShellInit);
+
+        for task in [
+            TaskMessage {
+                channel_id,
+                command: HdcCommand::KernelEcho,
+                payload: [vec![MessageLevel::Info as u8], b"notice\r\n".to_vec()].concat(),
+            },
+            TaskMessage {
+                channel_id,
+                command: HdcCommand::KernelEchoRaw,
+                payload: b"$ ".to_vec(),
+            },
+            TaskMessage {
+                channel_id,
+                command: HdcCommand::KernelChannelClose,
+                payload: vec![1],
+            },
+        ] {
+            assert!(usb_map.route_response(session_id, channel_id, task).await);
+        }
+
+        assert_eq!(recv_channel_message(&mut client_rd).await.unwrap(), b"notice\r\n");
+        assert_eq!(recv_channel_message(&mut client_rd).await.unwrap(), b"$ ");
+        tokio::time::timeout(std::time::Duration::from_secs(1), bridge)
+            .await
+            .expect("remote close must not wait for client input")
+            .unwrap();
+        let close_ack = daemon_rx.recv().await.unwrap();
+        let close_ack = hdc_protocol::serializer::unpack_task_message(&close_ack).unwrap();
+        assert_eq!(close_ack.command, HdcCommand::KernelChannelClose);
+        assert_eq!(close_ack.payload, vec![0]);
+    }
+
+    #[tokio::test]
+    async fn shell_bridge_client_close_notifies_daemon() {
+        let session_id = 33;
+        let channel_id = 44;
+        let (bridge, client_rd, client_wr, mut daemon_rx, _usb_map) =
+            spawn_shell_test_bridge(session_id, channel_id).await;
+
+        let init = daemon_rx.recv().await.unwrap();
+        assert_eq!(hdc_protocol::serializer::unpack_task_message(&init).unwrap().command, HdcCommand::ShellInit);
+        drop(client_rd);
+        drop(client_wr);
+
+        let close = tokio::time::timeout(std::time::Duration::from_secs(1), daemon_rx.recv())
+            .await.unwrap().unwrap();
+        let close = hdc_protocol::serializer::unpack_task_message(&close).unwrap();
+        assert_eq!(close.command, HdcCommand::KernelChannelClose);
+        assert_eq!(close.channel_id, channel_id);
+        assert_eq!(close.payload, vec![0]);
+        tokio::time::timeout(std::time::Duration::from_secs(1), bridge)
+            .await.unwrap().unwrap();
     }
 }
